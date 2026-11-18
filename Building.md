@@ -61,9 +61,12 @@ sudo dnf install -y \
     alsa-lib-devel pulseaudio-libs-devel pipewire-devel pipewire-jack-audio-connection-kit-devel \
     openssl-devel ffmpeg-devel zlib-ng-compat-static \
     ImageMagick librsvg2-tools dosfstools mtools jq wine \
-    flatpak flatpak-builder \
+    flatpak flatpak-builder desktop-file-utils libappstream-glib appstream \
     ucrt64-gcc ucrt64-gcc-c++ ucrt64-crt ucrt64-headers ucrt64-binutils \
     ucrt64-openssl ucrt64-openssl-static ucrt64-zlib ucrt64-zlib-static
+
+flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+flatpak install -y flathub org.freedesktop.Platform//26.08 org.freedesktop.Sdk//26.08 org.flatpak.Builder
 ```
 
 > **Important (Fedora):** `libstdc++-static` is mandatory because Release builds statically link libstdc++ with `--whole-archive -lstdc++ --no-whole-archive` via `cmake/CompilerOptions.cmake`.
@@ -134,7 +137,7 @@ The repository includes a unified build script, `./build.sh`, which automates ca
 | `--clean` | None | Wipes the target build folder before compiling. |
 | `--reconfigure` / `--configure` | None | Forces CMake to re-run configuration step. |
 | `--minimal-core` | None | Builds only the lightweight headless NSF audio runner executable. |
-| `--run` | None | For web builds, launches the local HTTP server and opens browser. |
+| `--run` | None | For web builds, launches the local HTTP server and opens browser. For Flatpak builds, installs and runs `dev.manufloso.sim_65c02`. |
 | `-h`, `--help` | None | Displays help and usage information. |
 
 ### Build Directory Hierarchy
@@ -148,7 +151,7 @@ Build artifacts are separated by platform and configuration to prevent cache pol
 | **Windows** | Release | `build_win/release/` | `output/SIM_65C02.exe` |
 | **Windows** | Debug | `build_win/debug/` | `output/SIM_65C02.exe` |
 | **WebAssembly** | Release / Debug | `build/web/` | `output/web/index.html` |
-| **Flatpak** | Release | `build/flatpak-build/` (repo: `build/flatpak-repo/`) | `output/SIM_65C02.flatpak` |
+| **Flatpak** | Release | `build/flatpak-build/` (repo: `build/flatpak-repo/`) | `output/dev.manufloso.sim_65c02.flatpak` |
 | **Minimal NSF** | Minimal Core | `build/nsf_core/` | `output/SIM_65C02` |
 
 ---
@@ -246,33 +249,45 @@ Output binary is placed in `output/SIM_65C02`.
 65c02-SIM includes a self-contained Flatpak recipe and Flathub AppStream metadata under `flatpak/`:
 
 - `flatpak/dev.manufloso.sim_65c02.yml`: Flatpak builder manifest targeting `org.freedesktop.Platform` / `org.freedesktop.Sdk` `26.08`.
+- `flatpak/python3-modules.yml`: Sub-manifest defining the offline Python 3 module dependencies (`Jinja2`, `packaging`, `mido`, `pillow`).
 - `flatpak/dev.manufloso.sim_65c02.desktop`: Desktop launcher entry (`dev.manufloso.sim_65c02`).
 - `flatpak/dev.manufloso.sim_65c02.metainfo.xml`: AppStream metadata and screenshots referencing `assets/screenshots/`.
 
 ### Local Flatpak Build
 
-Install `flatpak` and `flatpak-builder`, add the Flathub remote, and install the `26.08` runtime and SDK:
+Install `flatpak` and `flatpak-builder`, add the Flathub remote, and install the `26.08` runtime, SDK, and `org.flatpak.Builder` (for linting):
 
 ```bash
 sudo dnf install -y flatpak flatpak-builder
 flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-flatpak install -y flathub org.freedesktop.Platform//26.08 org.freedesktop.Sdk//26.08
+flatpak install -y flathub org.freedesktop.Platform//26.08 org.freedesktop.Sdk//26.08 org.flatpak.Builder
 ./build.sh --target flatpak
+
+# Install and launch the generated bundle (or pass --run above)
+flatpak install -y --user --reinstall output/dev.manufloso.sim_65c02.flatpak
+flatpak run dev.manufloso.sim_65c02
 ```
 
-This invokes `flatpak-builder --force-clean --repo=build/flatpak-repo build/flatpak-build flatpak/dev.manufloso.sim_65c02.yml` and bundles the resulting `.flatpak` package to `output/SIM_65C02.flatpak`.
+By default, `./build.sh --target flatpak` automatically synchronizes release metadata via the GitHub API—updating the `<releases>` version and date in `flatpak/dev.manufloso.sim_65c02.metainfo.xml`, as well as the `master` tag/commit, `SDK`/`MicroDOS` commits, and `SDK.zip` SHA-256 in `flatpak/dev.manufloso.sim_65c02.yml`—before running `flatpak-builder --force-clean --repo=build/flatpak-repo build/flatpak-build flatpak/dev.manufloso.sim_65c02.yml` and bundling `output/dev.manufloso.sim_65c02.flatpak`. Pass `--run` to install and launch the bundle automatically after building.
+
+When building inside CI or before a tag/asset is published on GitHub, pass `--local-sources` (`./build.sh --target flatpak --local-sources`) to temporarily build from the checked-out workspace and local `SDK.zip` artifact instead of the remote release sources.
+
+Every `./build.sh --target flatpak` run also performs automatic validation:
+- `desktop-file-validate` on `flatpak/dev.manufloso.sim_65c02.desktop`.
+- `appstreamcli validate` on `flatpak/dev.manufloso.sim_65c02.metainfo.xml`.
+- `flatpak-builder-lint` (via `org.flatpak.Builder`) on the manifest and generated OSTree repository.
 
 ### Bundled Runtime Tools
 
 To make the built-in IDE, cartridge generator, and media recording tools work without host packages, the Flatpak manifest bundles the following dependencies into `/app`:
 
-- **LLVM-MOS SDK (`v23.4.0`):** Installed under `/app/toolchain/` and exposed to CMake via `-DLLVM_MOS_DIR=/app/toolchain/bin` (`MOS_CLANG_DEFAULT_PATH`) and at runtime via `MOS_CLANG=/app/toolchain/bin/mos-common-clang`.
-- **FFmpeg (`n8.1.3`):** Built as shared libraries in `/app/lib` for video and GIF export.
-- **dosfstools (`v4.2`):** Configured with `--sbindir=/app/bin --enable-compat-symlinks` so `mkfs.fat` is available on `PATH`.
-- **mtools (`4.0.50`):** Configured with `--disable-floppyd --without-x` for FAT16 SD image manipulation (`mmd`, `mcopy`).
-- **Python 3 Modules:** `MarkupSafe==3.0.2`, `Jinja2==3.1.6`, `packaging==24.2`, `mido==1.3.3`, and `pillow==11.1.0` installed under `/app` and exposed via `PYTHONPATH=/app/lib/python3.14/site-packages`.
+- **LLVM-MOS (`llvm-mos` & `llvm-mos-sdk` `v23.4.0`):** Compiled from source via `buildsystem: cmake-ninja` across `x86_64` and `aarch64` (stripping `clang-tools-extra` from `MOS.cmake`), installed under `/app/toolchain/` and exposed to CMake via `-DLLVM_MOS_DIR=/app/toolchain/bin` (`MOS_CLANG_DEFAULT_PATH`) and at runtime via `MOS_CLANG=/app/toolchain/bin/mos-common-clang`.
+- **SDL3 & FFmpeg:** Provided directly by the `org.freedesktop.Platform` `26.08` runtime rather than built in the manifest (`-DUSE_SYSTEM_SDL3=ON` for SDL3; `libavcodec`, `libavformat`, `libswscale`, and `libavutil` for video and GIF export).
+- **dosfstools (`v4.2`):** Configured with `--sbindir=/app/bin --enable-compat-symlinks` so `mkfs.fat` is available on `PATH`, with `x-checker-data` tracking upstream releases.
+- **mtools (`4.0.50`):** Configured with `--disable-floppyd --without-x` for FAT16 SD image manipulation (`mmd`, `mcopy`), with `x-checker-data` tracking upstream releases.
+- **Python 3 Modules:** Defined in `flatpak/python3-modules.yml` (`Jinja2==3.1.6`, `packaging==24.2`, `mido==1.3.3`, and `pillow==11.1.0`, while `MarkupSafe` is already provided by `26.08`), installed under `/app` and exposed via `PYTHONPATH=/app/lib/python3.14/site-packages`.
 
-Because `flatpak-builder` executes module builds offline, all 10 CMake `FetchContent` dependencies are declared as manifest sources under `_flatpak_deps/` and configured with `-DFETCHCONTENT_FULLY_DISCONNECTED=ON` and `-DFETCHCONTENT_SOURCE_DIR_<DEP>`.
+Because `flatpak-builder` executes module builds offline, `sim_65c02` builds via `buildsystem: cmake-ninja` with `-DBUILD_UNIT_TESTS=OFF`, `-DUSE_SYSTEM_SDL3=ON`, and `-DFETCHCONTENT_FULLY_DISCONNECTED=ON`. Its third-party `FetchContent` dependencies are declared as manifest sources under `_flatpak_deps/` and discovered automatically by `cmake/Dependencies.cmake` (`FETCHCONTENT_SOURCE_DIR_<DEP>`).
 
 ### Sandbox Path Behavior
 
@@ -409,6 +424,6 @@ Continuous Integration and Release Packaging are managed via **GitHub Actions** 
   3. **Linux Build (`build-linux`):** Compiles using mold and runs unit tests via `ctest`.
   4. **Windows Cross-Build & Test (`build-windows`, `test-windows`):** Compiles MinGW UCRT64 executable and validates the test suite under Wine.
   5. **WebAssembly Deployment (`build-web`):** Compiles the Wasm SPA and deploys the build folder to the `gh-pages` branch.
-  6. **Flatpak Bundle (`build-flatpak`):** Builds `SIM_65C02.flatpak` inside a privileged `fedora:latest` container against `org.freedesktop.Sdk//26.08`.
-  7. **GitHub Release (`release`):** Attaches `SIM_65C02` (Linux), `SIM_65C02.exe` (Windows), `SIM_65C02.flatpak` (Flatpak), and `SDK.zip` to the GitHub release.
+  6. **Flatpak Bundles (`build-flatpak`):** Builds a multi-arch matrix (`x86_64` on `ubuntu-latest` and `aarch64` on `ubuntu-24.04-arm`) inside a privileged `fedora:latest` container with `org.freedesktop.Platform//26.08`, `org.freedesktop.Sdk//26.08`, and `org.flatpak.Builder`. Runs `./build.sh --target flatpak --local-sources` (including `desktop-file-validate`, `appstreamcli validate`, and `flatpak-builder-lint`) and packages `dev.manufloso.sim_65c02-x86_64.flatpak` and `dev.manufloso.sim_65c02-aarch64.flatpak`.
+  7. **GitHub Release (`release`):** Attaches `SIM_65C02` (Linux), `SIM_65C02.exe` (Windows), `dev.manufloso.sim_65c02-x86_64.flatpak` (Flatpak x86_64), `dev.manufloso.sim_65c02-aarch64.flatpak` (Flatpak aarch64), and `SDK.zip` to the GitHub release.
   8. **Wiki Synchronization (`update-wiki`):** Automatically syncs documentation from the `Wiki` git branch to the live GitHub Wiki repository.
