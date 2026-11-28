@@ -22,8 +22,9 @@ This guide provides a comprehensive walkthrough for building the **65c02-SIM** e
 - [Toolchain & Compiler Optimizations](#toolchain--compiler-optimizations)
   - [C++23 Standard](#c23-standard)
   - [Mold Linker Integration](#mold-linker-integration)
-  - [ccache Acceleration](#ccache-acceleration)
-  - [Link-Time Optimization (LTO)](#link-time-optimization-lto)
+  - [ccache Acceleration & Precompiled Headers (PCH)](#ccache-acceleration--precompiled-headers-pch)
+  - [Link-Time Optimization (LTO) & Compiler Flags](#link-time-optimization-lto--compiler-flags)
+  - [Opt-In Architecture & PGO Options](#opt-in-architecture--pgo-options)
 - [Dependency Resolution (`Dependencies.cmake`)](#dependency-resolution-dependenciescmake)
 - [Embedded Resources Pipeline](#embedded-resources-pipeline)
 - [CI/CD Automation](#cicd-automation)
@@ -278,6 +279,12 @@ To make the built-in IDE, cartridge generator, and media recording tools work wi
 
 Because `flatpak-builder` executes module builds offline, `sim_65c02` builds via `buildsystem: cmake-ninja` with `-DBUILD_UNIT_TESTS=OFF`, `-DUSE_SYSTEM_SDL3=ON`, `-DBUILD_SDK_BUNDLE=ON`, and `-DFETCHCONTENT_FULLY_DISCONNECTED=ON`. Passing `-DBUILD_SDK_BUNDLE=ON` builds `SDK.zip` directly from the in-tree `sdk/`, `tools/`, and `assets/` directories during the CMake build. Its third-party `FetchContent` dependencies are declared as manifest sources under `_flatpak_deps/` and discovered automatically by `cmake/Dependencies.cmake` (`FETCHCONTENT_SOURCE_DIR_<DEP>`).
 
+### Flathub Auto-Updates & Metainfo Stamping
+
+- **AppStream `<releases>` Stamping:** On Linux and Flatpak builds, `cmake/EmbeddedResources.cmake` invokes `cmake/embed_resource.py --mode metainfo` to stamp the current Git tag version and commit date into the generated `dev.manufloso.sim_65c02.metainfo.xml` installed by `cmake/FrontendTarget.cmake` (preserving the existing `<releases>` block when built outside a tagged Git checkout).
+- **Flathub `x-checker-data`:** In `flatpak/dev.manufloso.sim_65c02.yml`, the main `sim_65c02` Git source declares `x-checker-data` (`type: git`, `tag-pattern: ^v([\d.]+)$`, `is-main-source: true`), and `dosfstools` / `mtools` track upstream releases with `x-checker-data`. `llvm-mos-sdk` intentionally omits `x-checker-data` so it stays synchronized with the pinned `llvm-mos` commit. `./build.sh --target flatpak` preserves the `sim_65c02` `x-checker-data` block when refreshing `tag:` and `commit:`.
+- **CI Flathub Sync (`update-flathub`):** On tag releases (`refs/tags/`), the `update-flathub` job in `.github/workflows/release.yml` can automatically sync `flatpak/dev.manufloso.sim_65c02.yml` and `flatpak/python3-modules.yml` into `flathub/dev.manufloso.sim_65c02` via a Pull Request when the optional `FLATHUB_TOKEN` GitHub Secret is set (falling back cleanly to Flathub's `flatpak-external-data-checker` when unset).
+
 ### Sandbox Path Behavior
 
 Inside a Flatpak sandbox, `/app/bin` is read-only. In `src/Frontend/Platform/PlatformUtils_Posix.cpp`, `GetAppConfigDirectory()` and `GetAppDataDirectory()` check whether `GetExecutableDirectory()` is writable (`access(..., W_OK) == 0`):
@@ -295,15 +302,22 @@ The repository defines native presets in `CMakePresets.json` (schema version 3, 
 # Configure using presets
 cmake --preset linux-release
 cmake --preset linux-debug
+cmake --preset linux-relwithdebinfo
+cmake --preset linux-release-native
 cmake --preset windows-release
 cmake --preset windows-debug
 
 # Build using presets
 cmake --build --preset linux-release -j$(nproc)
 cmake --build --preset linux-debug -j$(nproc)
+cmake --build --preset linux-relwithdebinfo -j$(nproc)
+cmake --build --preset linux-release-native -j$(nproc)
 cmake --build --preset windows-release -j$(nproc)
 cmake --build --preset windows-debug -j$(nproc)
 ```
+
+- **`linux-relwithdebinfo`**: Configures `RelWithDebInfo` in `build/relwithdebinfo` (Ninja) with `-O3` optimizations and debug symbols for profiling (`perf`, `valgrind`, `gdb`).
+- **`linux-release-native`**: Configures `Release` in `build/release-native` (Ninja) with `ENABLE_NATIVE_ARCH=ON` (`-march=native -mtune=native`).
 
 ---
 
@@ -323,14 +337,17 @@ Modern C++ features utilized across the codebase include `std::span`, `std::expe
 
 ### Mold Linker Integration
 
-On Linux, `cmake/CompilerOptions.cmake` mandates the use of the **mold** high-speed linker:
+On Linux, `cmake/CompilerOptions.cmake` prefers the **mold** high-speed linker when present and checks for `libstdc++.a` (`HAVE_STATIC_LIBSTDCXX`) before enabling static `libstdc++` linking in `Release`:
 
 ```cmake
 if(UNIX AND NOT EMSCRIPTEN)
-    find_program(MOLD_PATH mold REQUIRED)
-    set(CMAKE_LINKER_TYPE MOLD)
-    add_link_options("-fuse-ld=mold")
-    if(CMAKE_BUILD_TYPE STREQUAL "Release")
+    find_program(MOLD_PATH mold)
+    if(MOLD_PATH)
+        set(CMAKE_LINKER_TYPE MOLD)
+        add_link_options("-fuse-ld=mold")
+    endif()
+    # ... checks -print-file-name=libstdc++.a -> HAVE_STATIC_LIBSTDCXX
+    if(CMAKE_BUILD_TYPE STREQUAL "Release" AND HAVE_STATIC_LIBSTDCXX)
         add_link_options("-Wl,--whole-archive" "-lstdc++" "-Wl,--no-whole-archive")
     endif()
 endif()
@@ -340,7 +357,7 @@ Additionally, `build.sh` automatically detects `mold` on Linux and passes `-DCMA
 
 Mold provides a 4x to 10x link-time acceleration over `gold` and `lld`, enabling virtually instantaneous incremental rebuilds when editing frontend or core code.
 
-### ccache Acceleration
+### ccache Acceleration & Precompiled Headers (PCH)
 
 `ccache` is integrated at both the CMake level and inside `build.sh`:
 
@@ -357,14 +374,27 @@ endif()
 - Caps maximum cache size at 15 GB (`ccache -M 15G`).
 - Displays cache hit ratios after build completion via `ccache -s`.
 - Clears cache counters on clean builds via `ccache -z`.
+- **Frontend PCH (`SIM_65C02`)**: `cmake/FrontendTarget.cmake` precompiles `<imgui.h>` alongside core standard headers (`<cstdint>`, `<vector>`, `<string>`, `<string_view>`, `<memory>`, `<algorithm>`, `<functional>`, `<utility>`, `<array>`) via `target_precompile_headers(SIM_65C02 PRIVATE ...)`.
 
-### Link-Time Optimization (LTO)
+### Link-Time Optimization (LTO) & Compiler Flags
 
-In `Release` configurations, Interprocedural Optimization (IPO/LTO) is enabled across all targets:
-- Native Linux / Windows: `-flto=auto -Wl,-O3 -Wl,--as-needed -Wl,--gc-sections -s`
-- Function and loop alignment: `-falign-functions=32 -falign-loops=32 -falign-jumps=32 -falign-labels=32`
-- Symbol visibility: `-fvisibility=hidden -fvisibility-inlines-hidden`
-- Dead code stripping: `-ffunction-sections -fdata-sections`
+In `Release` and `RelWithDebInfo` configurations, `cmake/CompilerOptions.cmake` applies targeted codegen and linker flags across GCC, Clang, and Emscripten:
+- **LTO Handling**:
+  - **Native (GCC / Clang)**: Uses `check_ipo_supported()` (`CheckIPOSupported`) and sets `CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON` when supported.
+  - **Emscripten (Wasm)**: Passes `-flto=full` in `CMAKE_C_FLAGS_RELEASE`, `CMAKE_CXX_FLAGS_RELEASE`, and Release link options.
+- **Common Optimization Flags (`Release` & `RelWithDebInfo`)**: `-O3 -ffunction-sections -fdata-sections -fno-math-errno -fno-trapping-math`, plus `-fno-plt` on Linux ELF (`UNIX AND NOT APPLE AND NOT EMSCRIPTEN`).
+- **Release-Only Flags**: `-DNDEBUG -fomit-frame-pointer` and native linker flags `-Wl,-O3 -Wl,--as-needed -Wl,--gc-sections -s` (`-Wl,--gc-sections` in `RelWithDebInfo`).
+- **Alignment & Visibility**: `-fvisibility=hidden -fvisibility-inlines-hidden` (non-Windows), and `-falign-functions=32 -falign-loops=32 -falign-jumps=32` on GCC (`GNU`, without `-falign-labels=32`).
+
+### Opt-In Architecture & PGO Options
+
+`cmake/CompilerOptions.cmake` exposes three opt-in optimization controls (all `OFF` by default):
+
+| Option | Values | Effect |
+|---|---|---|
+| `ENABLE_NATIVE_ARCH` | `OFF` (default) / `ON` | Adds `-march=native -mtune=native` on GCC/Clang for non-cross native builds. |
+| `ENABLE_WASM_SIMD` | `OFF` (default) / `ON` | Adds `-msimd128` for Emscripten WebAssembly builds. |
+| `PGO_MODE` | `OFF` (default), `GENERATE`, `USE` | Enables Profile-Guided Optimization (`-fprofile-generate` or `-fprofile-use`, plus `-fprofile-correction` on GCC). |
 
 ---
 
@@ -400,6 +430,7 @@ The build system utilizes a custom Python utility (`cmake/embed_resource.py`), i
 4. **Cascadia Mono Font (`CascadiaMono.cpp`):** Base85-encoded monospace font data compiled into source memory.
 5. **SID Wavetables (`SIDWaveTables.cpp`):** High-precision precalculated wavetables for the MOS 6581/8580 SID sound generator.
 6. **SDK Bundle (`sdk_zip.h`):** Packages `SDK.zip` into the binary so users can extract SDK files directly from the UI. When configuring CMake with `-DBUILD_SDK_BUNDLE=ON` (such as in Flatpak builds), CMake builds `SDK.zip` from `sdk/`, `tools/`, and `assets/` during the build if a pre-built archive is not present.
+7. **AppStream Metainfo (`dev.manufloso.sim_65c02.metainfo.xml`):** On Linux and Flatpak builds, `cmake/embed_resource.py --mode metainfo` stamps the `<releases>` entry in the generated metainfo XML with the Git tag version and commit date at build time before installation.
 
 ---
 
@@ -416,3 +447,4 @@ Continuous Integration and Release Packaging are managed via **GitHub Actions** 
   6. **Flatpak Bundles (`build-flatpak`):** Builds a multi-arch matrix (`x86_64` on `ubuntu-latest` and `aarch64` on `ubuntu-24.04-arm`) inside a privileged `fedora:latest` container with `org.freedesktop.Platform//26.08`, `org.freedesktop.Sdk//26.08`, and `org.flatpak.Builder`. Runs `./build.sh --target flatpak --local-sources` (including `desktop-file-validate`, `appstreamcli validate`, and `flatpak-builder-lint`) and packages `dev.manufloso.sim_65c02-x86_64.flatpak` and `dev.manufloso.sim_65c02-aarch64.flatpak`.
   7. **GitHub Release (`release`):** Attaches `SIM_65C02` (Linux), `SIM_65C02.exe` (Windows), `dev.manufloso.sim_65c02-x86_64.flatpak` (Flatpak x86_64), `dev.manufloso.sim_65c02-aarch64.flatpak` (Flatpak aarch64), and `SDK.zip` to the GitHub release.
   8. **Wiki Synchronization (`update-wiki`):** Automatically syncs documentation from `wiki/` on the `master` branch to the live GitHub Wiki repository.
+  9. **Flathub Manifest Sync (`update-flathub`):** Runs after `release` on version tags (`refs/tags/`). When the optional `FLATHUB_TOKEN` GitHub Secret is configured, it clones `flathub/dev.manufloso.sim_65c02`, copies `flatpak/dev.manufloso.sim_65c02.yml` and `flatpak/python3-modules.yml` with the tagged `tag` and `commit` SHA stamped on the `65c02-SIM` source, pushes `release/<tag>`, and opens a Pull Request against `master` if none is open; otherwise, it logs a notice and leaves tag tracking to Flathub's `flatpak-external-data-checker`.
